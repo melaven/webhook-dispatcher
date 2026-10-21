@@ -1,405 +1,149 @@
-# 🚀 Secure B2B Webhook Dispatcher
+# Secure B2B Webhook Dispatcher
 
-[![Production Ready](https://img.shields.io/badge/production-ready-green.svg)](https://github.com/melaven/webhook-dispatcher)
-[![Security](https://img.shields.io/badge/security-enterprise-blue.svg)](https://github.com/melaven/webhook-dispatcher)
-[![Docker](https://img.shields.io/badge/docker-supported-blue.svg)](https://hub.docker.com/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.104+-green.svg)](https://fastapi.tiangolo.com/)
-[![Tests](https://img.shields.io/badge/tests-43%20passed-brightgreen.svg)](https://github.com/melaven/webhook-dispatcher)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Docker Compose](https://img.shields.io/badge/Docker%20Compose-supported-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 
-A **production-ready**, **enterprise-grade** webhook dispatcher built with **FastAPI**, **Pydantic**, and **SQLAlchemy**. Designed to securely capture, validate, and audit incoming webhooks from external B2B systems with **military-grade security** and **professional PDF report generation**.
+🇬🇧 [English](README.md) | 🇷🇺 [Русский](README.ru.md) | 🇩🇪 [Deutsch](README.de.md) | 🇫🇷 [Français](README.fr.md) | 🇨🇳 [简体中文](README.zh-CN.md)
 
-## ✨ Key Features
+A FastAPI service for receiving and auditing B2B webhooks, with API-key authentication, timestamp/nonce replay checks, and a separate Excel-to-PDF reporting endpoint.
 
-🔐 **Multi-layer Security**
-- API key authentication with configurable validation
-- HMAC-SHA256 signature verification
-- Replay attack protection (timestamp + nonce validation)
-- Rate limiting via nginx reverse proxy
-- Path-based security blocking
+The repository also contains an HTML report template and a PDF pipeline based on Pandas, Jinja2, and WeasyPrint. This README describes the code as it currently exists; it does not claim production readiness or controls that are not enforced by the implementation.
 
-📊 **Professional PDF Reports**
-- Generate beautiful PDF reports from Excel data
-- Clean B2B design with corporate styling
-- WeasyPrint + Pandas integration
-- Automatic metrics calculation (revenue, leads, conversion)
+## What It Does
 
-🏗️ **Clean Architecture**
-- Domain/Application/Infrastructure layers separation
-- Strict typing with Pydantic v2
-- Comprehensive input validation
-- Immutable audit trail
+- Accepts webhook events at `POST /api/v1/webhook/incoming`, validates payloads, and records audit data in SQLite.
+- Requires an `X-API-Key` for the webhook and protected statistics endpoints.
+- Checks replay-protection headers (`X-Timestamp` and `X-Nonce`) by default.
+- Supports an `X-Hub-Signature-256` HMAC-SHA256 header.
+- Generates PDF reports from uploaded Excel workbooks and serves the resulting file to the client.
+- Runs behind Nginx in the supplied Docker Compose configuration, with per-IP request limiting on API routes.
 
-🐳 **Production Infrastructure**
-- Docker Compose with nginx + Redis + FastAPI
-- Health checks and graceful shutdowns
-- Configurable environment management
-- Zero-downtime deployment ready
+## Architecture
 
-🧪 **Comprehensive Testing**
-- 43 automated tests covering all scenarios
-- Security integration tests
-- Replay protection validation
-- Business logic verification
+```mermaid
+flowchart LR
+    WebhookClient["External Webhook / Client"] -->|HTTP POST| Nginx["Nginx Reverse Proxy<br/>API rate limiting"]
+    Nginx -->|/api/v1/webhook/incoming| WebhookAPI["FastAPI Webhook Endpoint"]
 
-## 🎯 Use Cases
+    WebhookAPI --> APIKey["Required API-Key Check"]
+    APIKey --> Replay["Timestamp + nonce replay check"]
+    Replay --> HMAC["Optional HMAC-SHA256 check<br/>see security note"]
+    HMAC --> Processor["Webhook validation and processing"]
+    Processor --> SQLite[("SQLite<br/>Webhook audit records")]
 
-- **CRM Integration**: Capture leads from Tilda, Webflow, HubSpot
-- **Payment Processing**: Handle Stripe, PayPal, Square webhooks
-- **E-commerce**: Process Shopify, WooCommerce order notifications
-- **Analytics**: Generate client reports from marketing data
-- **B2B Systems**: Secure inter-service communication
-
-## 🚀 Quick Start
-
-### Option 1: Docker Deployment (Recommended)
-
-```bash
-# Clone the repository
-git clone https://github.com/melaven/webhook-dispatcher.git
-cd webhook-dispatcher
-
-# Configure your environment
-cp .env.example .env
-# Edit .env with your API keys (see Configuration section)
-
-# Build and run with Docker Compose
-docker compose up -d --build
-
-# Check services status
-docker ps
+    ReportClient["Report Client"] -->|Excel upload| Nginx
+    Nginx -->|/api/reports/generate| ReportAPI["FastAPI Reports Endpoint"]
+    ReportAPI --> Pandas["Pandas<br/>Excel parsing and metrics"]
+    Pandas --> Jinja["Jinja2<br/>HTML report template"]
+    Jinja --> WeasyPrint["WeasyPrint<br/>PDF rendering"]
+    WeasyPrint --> TempFile["Temporary PDF file"]
+    TempFile -->|FileResponse download| ReportClient
 ```
 
-Your webhook dispatcher is now running at `http://localhost:8000`!
+The PDF endpoint returns the generated file directly to the client. The current implementation does **not** upload reports to S3 or another object-storage service.
 
-### Option 2: Local Development
+## Security Behavior and Current Limitations
+
+- **API key:** The webhook and statistics endpoints require the `X-API-Key` header.
+- **Replay checks:** The webhook endpoint checks `X-Timestamp` and `X-Nonce` by default. Timestamps older than five minutes are rejected; nonces must be at least 16 characters and are kept in an in-process cache. This cache is not shared between processes and is cleared on restart.
+- **HMAC is not currently fail-closed:** The webhook route checks a signature when one is supplied, but a missing signature is allowed and an invalid signature is logged without rejecting the request. Therefore, HMAC must not be represented or relied upon as an enforced authentication gate in the current code.
+- **PDF rendering can block the event loop:** The async report endpoints call Pandas and WeasyPrint synchronously. This CPU- and I/O-heavy work is **not currently offloaded with `run_in_threadpool` or a background job**, so report generation can delay other requests handled by the same worker.
+- **No object storage:** Generated PDFs are written to temporary files and returned through an HTTP file response.
+
+These implementation details should be addressed and covered by tests before describing the service as production-ready or treating HMAC as a security boundary.
+
+## Quick Start
+
+### Docker Compose
 
 ```bash
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment
+git clone https://github.com/melaven/webhook-dispatcher.git
+cd webhook-dispatcher
 cp .env.example .env
-# Edit .env with your configuration
+# Set unique DISPATCHER_API_KEY and WEBHOOK_SECRET values in .env.
+docker compose up --build
+```
 
-# Run the application
+The Compose configuration publishes Nginx on ports 80 and 443. The API is available through the proxy; for local development, the service can also be started directly:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
 python main.py
 ```
 
-## ⚙️ Configuration
+## Send a Signed Test Webhook
 
-### Environment Setup
-
-1. **Copy the example configuration:**
-```bash
-cp .env.example .env
-```
-
-2. **Generate secure API keys:**
-```bash
-# Generate API key (32 characters)
-python -c "import secrets; print('DISPATCHER_API_KEY=' + secrets.token_hex(32))"
-
-# Generate HMAC secret (64 characters)
-python -c "import secrets; print('WEBHOOK_SECRET=' + secrets.token_hex(64))"
-```
-
-3. **Update .env with your keys:**
-```bash
-# Required: Your webhook API key
-DISPATCHER_API_KEY=your_secure_api_key_here_64_chars_minimum
-
-# Optional: HMAC signature verification
-WEBHOOK_SECRET=your_hmac_secret_key_here_128_chars_recommended
-
-# Optional: Database configuration
-DATABASE_URL=sqlite:///./data/webhook_audit.db
-```
-
-### Security Best Practices
-
-- 🔐 Use different API keys for development/staging/production
-- 🔄 Rotate keys regularly (monthly recommended)
-- 🛡️ Enable HMAC verification for critical webhooks
-- 📝 Monitor audit logs for suspicious activity
-- 🔒 Use HTTPS in production (configure nginx SSL)
-
-## 📡 API Usage
-
-### Send a Webhook
+The example computes HMAC-SHA256 over the **exact request body bytes** and includes the required API key and replay-protection headers. Set local development credentials first:
 
 ```bash
-# Lead creation webhook
-curl -X POST "http://localhost:8000/api/v1/webhook/incoming" \
-  -H "X-API-Key: your_api_key_here" \
+export DISPATCHER_API_KEY='replace-with-your-local-api-key'
+export WEBHOOK_SECRET='replace-with-your-local-hmac-secret'
+
+BODY='{"event_type":"lead.created","source":"demo","data":{"name":"Demo User","phone":"+12025550123","email":"demo@example.com"}}'
+TIMESTAMP="$(date +%s)"
+NONCE="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+SIGNATURE="$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')"
+
+curl --fail-with-body -X POST "http://localhost/api/v1/webhook/incoming" \
   -H "Content-Type: application/json" \
-  -d '{
-    "event_type": "lead.created",
-    "timestamp": 1726480000,
-    "source": "landing_page",
-    "data": {
-      "name": "John Doe",
-      "phone": "+1234567890", 
-      "email": "john@example.com",
-      "metadata": {
-        "utm_source": "google",
-        "utm_campaign": "q4_2024"
-      }
-    }
-  }'
+  -H "X-API-Key: $DISPATCHER_API_KEY" \
+  -H "X-Timestamp: $TIMESTAMP" \
+  -H "X-Nonce: $NONCE" \
+  -H "X-Hub-Signature-256: sha256=$SIGNATURE" \
+  --data-binary "$BODY"
 ```
 
-### Generate PDF Report
+> **Important:** A valid signature is accepted, but the current endpoint does not reject missing or invalid HMAC signatures. This demo shows how to calculate and send a signature; it does not make HMAC enforcement effective. Do not use the current behavior as proof that unsigned or tampered requests are rejected.
+
+Each request needs a fresh nonce. Replay protection uses an in-memory cache, so it is per process and does not survive restarts.
+
+## Generate a PDF Report
+
+Upload an `.xlsx` or `.xls` workbook (maximum 10 MB) and download the generated PDF:
 
 ```bash
-# Generate sample report
-curl -X GET "http://localhost:8000/api/reports/sample?client_name=Demo%20Client" \
-  -H "X-API-Key: your_api_key_here" \
-  --output sample_report.pdf
-
-# Generate report from Excel file
-curl -X POST "http://localhost:8000/api/reports/generate" \
-  -H "X-API-Key: your_api_key_here" \
-  -F "excel_file=@your_data.xlsx" \
-  -F "client_name=Your Company Name" \
-  --output client_report.pdf
+curl --fail-with-body -X POST "http://localhost/api/reports/generate" \
+  -H "X-API-Key: $DISPATCHER_API_KEY" \
+  -F "excel_file=@./sample.xlsx" \
+  -F "client_name=Demo Client" \
+  --output report.pdf
 ```
 
-## 📊 Supported Event Types
+The endpoint parses the workbook with Pandas, calculates report metrics, renders the HTML template with Jinja2, generates a PDF with WeasyPrint, and returns it as a file response. Rendering currently runs synchronously inside the async endpoint and can block that API worker's event loop.
 
-### Lead Creation (`lead.created`)
-```json
-{
-  "event_type": "lead.created",
-  "timestamp": 1726480000,
-  "source": "tilda_landing",
-  "data": {
-    "name": "John Doe",
-    "phone": "+1234567890",
-    "email": "john@example.com",
-    "metadata": {
-      "utm_source": "google",
-      "utm_campaign": "q4_2024",
-      "landing_page": "/pricing"
-    }
-  }
-}
-```
+## API Endpoints
 
-### Payment Success (`payment.succeeded`)
-```json
-{
-  "event_type": "payment.succeeded", 
-  "timestamp": 1726480000,
-  "source": "stripe_gateway",
-  "data": {
-    "transaction_id": "txn_1234567890",
-    "amount": 99.99,
-    "currency": "USD",
-    "customer_email": "customer@example.com",
-    "product_id": "premium_plan"
-  }
-}
-```
+| Method | Endpoint | Authentication | Purpose |
+|---|---|---|---|
+| `POST` | `/api/v1/webhook/incoming` | API key; replay headers required by default; HMAC optional in current implementation | Validate and audit an incoming event |
+| `GET` | `/api/v1/stats` | API key | Return webhook statistics |
+| `GET` | `/api/v1/security/replay-stats` | API key | Return replay-cache statistics |
+| `POST` | `/api/reports/generate` | API key | Generate a PDF from an Excel upload |
+| `GET` | `/api/reports/sample` | API key | Generate and download a sample PDF |
+| `GET` | `/health` | None | Health check |
+| `GET` | `/docs` | None | FastAPI interactive API documentation |
 
-### Order Creation (`order.created`)
-```json
-{
-  "event_type": "order.created",
-  "timestamp": 1726480000,
-  "source": "shopify_store",
-  "data": {
-    "order_id": "ord_1234567890",
-    "customer_email": "customer@example.com",
-    "amount": 299.99,
-    "currency": "USD",
-    "items": [
-      {
-        "name": "Premium Widget",
-        "quantity": 2,
-        "price": 149.99
-      }
-    ]
-  }
-}
-```
+## Technology Stack
 
-## 🧪 Testing
+- **API:** Python, FastAPI, Pydantic
+- **Persistence:** SQLAlchemy async with SQLite for webhook audit records
+- **Webhook controls:** API-key validation, HMAC-SHA256 support, timestamp and nonce replay checks
+- **Reporting:** Pandas, Jinja2, WeasyPrint
+- **Edge and packaging:** Nginx, Docker Compose
 
-### Run All Tests
-```bash
-# Run the complete test suite
-pytest -v
+Redis is included in the supplied Compose configuration, but the current replay nonce cache is process-local; this README does not claim Redis-backed replay protection.
 
-# Expected output:
-# =================== 43 passed, 4 skipped, 0 failed ===================
-```
+## Tests and Further Documentation
 
-### Test Categories
-- **Security Tests**: API authentication, HMAC validation, replay protection
-- **Business Logic**: Webhook processing, data validation, audit trail  
-- **Integration Tests**: End-to-end webhook processing scenarios
-- **PDF Generation**: Report template rendering and Excel processing
-
-### Manual Testing
-```bash
-# Test webhook endpoint
-python test_integration_security.py
-
-# Test PDF generation
-python app/services/test_reports.py
-
-# Verify project structure
-python check_project.py
-```
-
-## 📈 API Documentation
-
-| Method | Endpoint | Auth | Description |
-|--------|----------|------|-------------|
-| `GET` | `/` | Optional | Service status and configuration |
-| `GET` | `/health` | None | Health check for load balancers |
-| `POST` | `/api/v1/webhook/incoming` | **Required** | Main webhook ingestion endpoint |
-| `GET` | `/api/v1/stats` | **Required** | Processing statistics and metrics |
-| `POST` | `/api/reports/generate` | **Required** | Generate PDF from Excel data |
-| `GET` | `/api/reports/sample` | **Required** | Generate sample PDF report |
-| `GET` | `/docs` | None | Interactive API documentation |
-| `GET` | `/redoc` | None | Alternative API documentation |
-
-## 🏗️ Architecture
-
-```
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│     nginx       │────│   FastAPI       │────│    SQLite       │
-│ (Reverse Proxy) │    │ (Application)   │    │ (Audit Trail)   │ 
-│ Rate Limiting   │    │ Business Logic  │    │ Webhook Logs    │
-│ Path Blocking   │    │ Validation      │    │ Statistics      │
-└─────────────────┘    └─────────────────┘    └─────────────────┘
-                                │
-                       ┌─────────────────┐
-                       │     Redis       │
-                       │ (Session Store) │
-                       │ Replay Cache    │
-                       └─────────────────┘
-```
-
-### Technology Stack
-
-- **FastAPI**: High-performance Python web framework
-- **Pydantic v2**: Data validation and settings management
-- **SQLAlchemy**: SQL toolkit and ORM with async support
-- **SQLite**: Lightweight database for audit trail
-- **Redis**: In-memory data store for caching and sessions
-- **nginx**: Reverse proxy with rate limiting
-- **WeasyPrint**: HTML/CSS to PDF rendering engine
-- **Pandas**: Data analysis and Excel processing
-- **Docker**: Containerization and deployment
-
-## 🔧 Production Deployment
-
-### Docker Stack Configuration
-
-```yaml
-# docker-compose.yml includes:
-- nginx: Reverse proxy with SSL termination
-- api: FastAPI application with security layers  
-- redis: Caching and session management
-- volumes: Persistent data and configuration
-```
-
-### Environment-Specific Deployment
+Run the repository's automated tests from the project root:
 
 ```bash
-# Development
-docker compose -f docker-compose.yml up -d
-
-# Production with SSL
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
-
-# Scaling (multiple API instances)  
-docker compose up -d --scale api=3
+pytest -q
 ```
 
-### Monitoring and Logging
-
-- **Health Checks**: Automatic container health monitoring
-- **Audit Trail**: Complete webhook processing history in SQLite
-- **Request Logging**: Structured logs for debugging and analysis
-- **Metrics**: Built-in statistics API for monitoring dashboards
-
-## 🛡️ Security Features
-
-### Authentication & Authorization
-- **API Key Validation**: Secure header-based authentication
-- **HMAC Verification**: Optional cryptographic signature validation
-- **Rate Limiting**: Request throttling to prevent abuse
-- **Path Security**: Blocking access to sensitive files (.env, .git)
-
-### Attack Prevention
-- **Replay Protection**: Timestamp + nonce validation prevents replay attacks
-- **Input Sanitization**: Strict Pydantic validation prevents injection
-- **Request Size Limits**: Protection against DoS attacks
-- **CORS Configuration**: Cross-origin request security
-
-### Data Protection
-- **Audit Trail**: Immutable log of all webhook processing
-- **Sensitive Data Masking**: API keys masked in logs
-- **Secure Headers**: Security headers for production deployment
-- **Environment Isolation**: Separate configurations per environment
-
-## 🤝 Contributing
-
-We welcome contributions! Please follow these guidelines:
-
-1. **Fork the repository**
-2. **Create a feature branch**: `git checkout -b feature/amazing-feature`
-3. **Add tests** for new functionality
-4. **Ensure security tests pass**: `pytest tests/test_security.py -v`
-5. **Update documentation** if needed
-6. **Submit a pull request**
-
-### Development Setup
-
-```bash
-# Install development dependencies
-pip install -r requirements.txt
-pip install pytest black isort
-
-# Run pre-commit checks
-black app/ tests/
-isort app/ tests/
-pytest -v
-```
-
-## 📋 Changelog
-
-### v4.0.0 - Latest
-- ✨ Professional PDF report generation system
-- 🔐 Enhanced security with replay attack protection  
-- 🐳 Complete Docker Compose infrastructure
-- 📊 Clean Architecture implementation
-- 🧪 Comprehensive test suite (43 tests)
-- 📚 Complete API documentation
-
-## 📄 License
-
-This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) file for details.
-
-## 🆘 Support
-
-- **Documentation**: [API Docs](http://localhost:8000/docs) | [ReDoc](http://localhost:8000/redoc)
-- **Issues**: [GitHub Issues](https://github.com/melaven/webhook-dispatcher/issues)
-- **Security**: Report security issues privately to [@hellofsleepingdolls@gmail.com]
-
----
-
-<div align="center">
-
-**Built with ❤️ for production B2B integrations that demand reliability, security, and auditability.**
-
-[⭐ Star this repo](https://github.com/melaven/webhook-dispatcher) if you find it useful!
-
-</div>
+- [Testing guide](TESTING.md)
+- [Replay protection guide](REPLAY_PROTECTION_GUIDE.md)
+- [License](LICENSE)
