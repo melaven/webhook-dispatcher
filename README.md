@@ -1,149 +1,107 @@
-# Secure B2B Webhook Dispatcher
+# Webhook Dispatcher
 
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Docker Compose](https://img.shields.io/badge/Docker%20Compose-supported-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+A FastAPI service that receives, validates, and logs incoming webhooks to SQLite, with API key authentication and timestamp/nonce replay protection. It also provides endpoints to generate PDF reports from uploaded Excel files.
 
-🇬🇧 [English](README.md) | 🇷🇺 [Русский](README.ru.md) | 🇩🇪 [Deutsch](README.de.md) | 🇫🇷 [Français](README.fr.md) | 🇨🇳 [简体中文](README.zh-CN.md)
+## Core Features
 
-A FastAPI service for receiving and auditing B2B webhooks, with API-key authentication, timestamp/nonce replay checks, and a separate Excel-to-PDF reporting endpoint.
+- Authenticates webhook, stats, security, and report requests via the `X-API-Key` header.
+- Enforces replay protection using `X-Timestamp` (300s max age by default) and `X-Nonce` (min 16 chars) backed by an in-memory `ReplayProtectionCache`.
+- Logs `X-Hub-Signature-256` / `X-Signature` SHA-256 verification results in audit mode.
+- Validates `lead.created`, `payment.succeeded`, and `order.created` payloads with Pydantic, falling back to `GenericWebhookPayload` for other event types.
+- Records webhook payloads, statuses, and errors asynchronously in SQLite (`data/webhook_audit.db`) via SQLAlchemy and `aiosqlite`.
+- Parses `.xlsx`/`.xls` uploads with Pandas and renders PDF reports using Jinja2 (`templates/report_template.html`) and WeasyPrint.
+- Includes an `nginx.conf` reverse-proxy setup with per-IP rate limiting and connection limits.
 
-The repository also contains an HTML report template and a PDF pipeline based on Pandas, Jinja2, and WeasyPrint. This README describes the code as it currently exists; it does not claim production readiness or controls that are not enforced by the implementation.
+## Stack & Architecture
 
-## What It Does
+- **Runtime**: Python 3.11+, FastAPI, Uvicorn
+- **Validation & Storage**: Pydantic, SQLAlchemy (async), SQLite (`aiosqlite`)
+- **Reporting**: Pandas, OpenPyXL, Jinja2, WeasyPrint
+- **Infrastructure**: Nginx, Docker Compose
 
-- Accepts webhook events at `POST /api/v1/webhook/incoming`, validates payloads, and records audit data in SQLite.
-- Requires an `X-API-Key` for the webhook and protected statistics endpoints.
-- Checks replay-protection headers (`X-Timestamp` and `X-Nonce`) by default.
-- Supports an `X-Hub-Signature-256` HMAC-SHA256 header.
-- Generates PDF reports from uploaded Excel workbooks and serves the resulting file to the client.
-- Runs behind Nginx in the supplied Docker Compose configuration, with per-IP request limiting on API routes.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    WebhookClient["External Webhook / Client"] -->|HTTP POST| Nginx["Nginx Reverse Proxy<br/>API rate limiting"]
-    Nginx -->|/api/v1/webhook/incoming| WebhookAPI["FastAPI Webhook Endpoint"]
-
-    WebhookAPI --> APIKey["Required API-Key Check"]
-    APIKey --> Replay["Timestamp + nonce replay check"]
-    Replay --> HMAC["Optional HMAC-SHA256 check<br/>see security note"]
-    HMAC --> Processor["Webhook validation and processing"]
-    Processor --> SQLite[("SQLite<br/>Webhook audit records")]
-
-    ReportClient["Report Client"] -->|Excel upload| Nginx
-    Nginx -->|/api/reports/generate| ReportAPI["FastAPI Reports Endpoint"]
-    ReportAPI --> Pandas["Pandas<br/>Excel parsing and metrics"]
-    Pandas --> Jinja["Jinja2<br/>HTML report template"]
-    Jinja --> WeasyPrint["WeasyPrint<br/>PDF rendering"]
-    WeasyPrint --> TempFile["Temporary PDF file"]
-    TempFile -->|FileResponse download| ReportClient
+```text
+Client --> Nginx (:80/:443) --> FastAPI (:8000) --> SQLite (data/webhook_audit.db)
+                                                --> Pandas + Jinja2 + WeasyPrint (PDF)
 ```
-
-The PDF endpoint returns the generated file directly to the client. The current implementation does **not** upload reports to S3 or another object-storage service.
-
-## Security Behavior and Current Limitations
-
-- **API key:** The webhook and statistics endpoints require the `X-API-Key` header.
-- **Replay checks:** The webhook endpoint checks `X-Timestamp` and `X-Nonce` by default. Timestamps older than five minutes are rejected; nonces must be at least 16 characters and are kept in an in-process cache. This cache is not shared between processes and is cleared on restart.
-- **HMAC is not currently fail-closed:** The webhook route checks a signature when one is supplied, but a missing signature is allowed and an invalid signature is logged without rejecting the request. Therefore, HMAC must not be represented or relied upon as an enforced authentication gate in the current code.
-- **PDF rendering can block the event loop:** The async report endpoints call Pandas and WeasyPrint synchronously. This CPU- and I/O-heavy work is **not currently offloaded with `run_in_threadpool` or a background job**, so report generation can delay other requests handled by the same worker.
-- **No object storage:** Generated PDFs are written to temporary files and returned through an HTTP file response.
-
-These implementation details should be addressed and covered by tests before describing the service as production-ready or treating HMAC as a security boundary.
 
 ## Quick Start
 
 ### Docker Compose
 
 ```bash
-git clone https://github.com/melaven/webhook-dispatcher.git
-cd webhook-dispatcher
 cp .env.example .env
-# Set unique DISPATCHER_API_KEY and WEBHOOK_SECRET values in .env.
-docker compose up --build
+# Edit .env and set DISPATCHER_API_KEY and WEBHOOK_SECRET
+docker compose up -d --build
 ```
 
-The Compose configuration publishes Nginx on ports 80 and 443. The API is available through the proxy; for local development, the service can also be started directly:
+Nginx listens on ports `80` and `443` and proxies requests to the API container on port `8000`.
+
+### Local Development
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
 python main.py
 ```
 
-## Send a Signed Test Webhook
+The development server runs at `http://localhost:8000` with interactive OpenAPI docs at `http://localhost:8000/docs`.
 
-The example computes HMAC-SHA256 over the **exact request body bytes** and includes the required API key and replay-protection headers. Set local development credentials first:
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `DISPATCHER_API_KEY` | `test-secret-key-12345` | API key required in the `X-API-Key` header |
+| `WEBHOOK_SECRET` | `super-secret-hmac-key` | Secret used for HMAC-SHA256 signature verification |
+| `REPLAY_PROTECTION_ENABLED` | `true` | Enables `X-Timestamp` and `X-Nonce` checks |
+| `MAX_TIMESTAMP_AGE_SECONDS` | `300` | Maximum accepted age for `X-Timestamp` in seconds |
+| `NONCE_CACHE_SIZE` | `10000` | Maximum number of nonces stored in memory |
+| `NONCE_CLEANUP_INTERVAL` | `3600` | Interval in seconds between expired nonce cleanups |
+
+
+## Endpoints
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `GET` | `/` | Optional `X-API-Key` | Service status and security config summary |
+| `GET`, `HEAD` | `/health` | Public | Database connectivity check |
+| `POST` | `/api/v1/webhook/incoming` | `X-API-Key`, `X-Timestamp`, `X-Nonce` | Receive, validate, and log a webhook |
+| `GET` | `/api/v1/stats` | `X-API-Key` | Webhook counts by status and event type |
+| `GET` | `/api/v1/security/replay-stats` | `X-API-Key` | Replay protection cache statistics |
+| `GET` | `/api/v1/security/config` | `X-API-Key` | Current security settings (secrets omitted) |
+| `POST` | `/api/reports/generate` | `X-API-Key` | Upload `.xlsx`/`.xls` (`excel_file`) and `client_name` to get a PDF |
+| `GET` | `/api/reports/sample` | `X-API-Key` | Generate a sample PDF report |
+| `GET` | `/api/reports/health` | Public | Check report template availability |
+
+Example webhook request:
 
 ```bash
-export DISPATCHER_API_KEY='replace-with-your-local-api-key'
-export WEBHOOK_SECRET='replace-with-your-local-hmac-secret'
+TIMESTAMP=$(date +%s)
+NONCE=$(python3 -c "import secrets; print(secrets.token_hex(16))")
 
-BODY='{"event_type":"lead.created","source":"demo","data":{"name":"Demo User","phone":"+12025550123","email":"demo@example.com"}}'
-TIMESTAMP="$(date +%s)"
-NONCE="$(python -c 'import secrets; print(secrets.token_hex(16))')"
-SIGNATURE="$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')"
-
-curl --fail-with-body -X POST "http://localhost/api/v1/webhook/incoming" \
+curl -X POST http://localhost:8000/api/v1/webhook/incoming \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: $DISPATCHER_API_KEY" \
+  -H "X-API-Key: test-secret-key-12345" \
   -H "X-Timestamp: $TIMESTAMP" \
   -H "X-Nonce: $NONCE" \
-  -H "X-Hub-Signature-256: sha256=$SIGNATURE" \
-  --data-binary "$BODY"
+  -d '{
+    "event_type": "payment.succeeded",
+    "timestamp": '"$TIMESTAMP"',
+    "source": "billing",
+    "data": {
+      "transaction_id": "txn_1234567890",
+      "amount": 99.95,
+      "currency": "USD",
+      "customer_email": "alex@example.com"
+    }
+  }'
 ```
 
-> **Important:** A valid signature is accepted, but the current endpoint does not reject missing or invalid HMAC signatures. This demo shows how to calculate and send a signature; it does not make HMAC enforcement effective. Do not use the current behavior as proof that unsigned or tampered requests are rejected.
-
-Each request needs a fresh nonce. Replay protection uses an in-memory cache, so it is per process and does not survive restarts.
-
-## Generate a PDF Report
-
-Upload an `.xlsx` or `.xls` workbook (maximum 10 MB) and download the generated PDF:
+## Testing
 
 ```bash
-curl --fail-with-body -X POST "http://localhost/api/reports/generate" \
-  -H "X-API-Key: $DISPATCHER_API_KEY" \
-  -F "excel_file=@./sample.xlsx" \
-  -F "client_name=Demo Client" \
-  --output report.pdf
+pytest tests/ -v
 ```
 
-The endpoint parses the workbook with Pandas, calculates report metrics, renders the HTML template with Jinja2, generates a PDF with WeasyPrint, and returns it as a file response. Rendering currently runs synchronously inside the async endpoint and can block that API worker's event loop.
-
-## API Endpoints
-
-| Method | Endpoint | Authentication | Purpose |
-|---|---|---|---|
-| `POST` | `/api/v1/webhook/incoming` | API key; replay headers required by default; HMAC optional in current implementation | Validate and audit an incoming event |
-| `GET` | `/api/v1/stats` | API key | Return webhook statistics |
-| `GET` | `/api/v1/security/replay-stats` | API key | Return replay-cache statistics |
-| `POST` | `/api/reports/generate` | API key | Generate a PDF from an Excel upload |
-| `GET` | `/api/reports/sample` | API key | Generate and download a sample PDF |
-| `GET` | `/health` | None | Health check |
-| `GET` | `/docs` | None | FastAPI interactive API documentation |
-
-## Technology Stack
-
-- **API:** Python, FastAPI, Pydantic
-- **Persistence:** SQLAlchemy async with SQLite for webhook audit records
-- **Webhook controls:** API-key validation, HMAC-SHA256 support, timestamp and nonce replay checks
-- **Reporting:** Pandas, Jinja2, WeasyPrint
-- **Edge and packaging:** Nginx, Docker Compose
-
-Redis is included in the supplied Compose configuration, but the current replay nonce cache is process-local; this README does not claim Redis-backed replay protection.
-
-## Tests and Further Documentation
-
-Run the repository's automated tests from the project root:
-
-```bash
-pytest -q
-```
-
-- [Testing guide](TESTING.md)
-- [Replay protection guide](REPLAY_PROTECTION_GUIDE.md)
-- [License](LICENSE)
+`tests/test_models.py`, `tests/test_schemas.py`, and the unit tests in `tests/test_replay_protection.py` run without a live server. `tests/test_security.py` and the integration tests in `tests/test_replay_protection.py` send requests to `http://127.0.0.1:8000` and require the service to be running.
